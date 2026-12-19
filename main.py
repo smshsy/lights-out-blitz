@@ -1,174 +1,100 @@
 import sys
+from functools import lru_cache
 
 
-def _precompute(h: int, w: int):
-    mask_h = (1 << h) - 1
-    col_m = [0] * h
-    e_full = [0] * h
-
-    for i in range(h):
-        c_prev = 0
-        c_cur = 1 << i
-        full = c_cur
-        for _ in range(w):
-            c_next = ((c_cur ^ (c_cur << 1) ^ (c_cur >> 1)) & mask_h) ^ c_prev
-            c_prev = c_cur
-            c_cur = c_next
-            full = (full << h) | c_next
-        col_m[i] = c_cur
-        e_full[i] = full >> h
-
-    rows = [0] * h
-    aug = [1 << r for r in range(h)]
-    for c in range(h):
-        mc = col_m[c]
-        bit_c = 1 << c
-        for r in range(h):
-            if (mc >> r) & 1:
-                rows[r] |= bit_c
-
-    pivot_cols = []
+@lru_cache(maxsize=None)
+def build(h, w):
+    # Equation rows over GF(2): pressing cell j toggles itself and neighbours.
+    n = h * w
+    eqs = []
+    for r in range(h):
+        for c in range(w):
+            mask = 0
+            for dr, dc in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+                rr, cc = r + dr, c + dc
+                if 0 <= rr < h and 0 <= cc < w:
+                    mask |= 1 << (rr * w + cc)
+            eqs.append(mask)
+    # Gaussian elimination to reduced row echelon form, tracking row ops.
+    rows = eqs[:]
+    ops = [1 << i for i in range(n)]
+    pivots = []
     rank = 0
-    for c in range(h):
-        bit_c = 1 << c
-        pivot = -1
-        for r in range(rank, h):
-            if rows[r] & bit_c:
-                pivot = r
+    for col in range(n):
+        piv = -1
+        for r in range(rank, n):
+            if (rows[r] >> col) & 1:
+                piv = r
                 break
-        if pivot == -1:
+        if piv == -1:
             continue
-        if pivot != rank:
-            rows[rank], rows[pivot] = rows[pivot], rows[rank]
-            aug[rank], aug[pivot] = aug[pivot], aug[rank]
-        prow = rows[rank]
-        paug = aug[rank]
-        for r in range(h):
-            if r != rank and (rows[r] & bit_c):
-                rows[r] ^= prow
-                aug[r] ^= paug
-        pivot_cols.append(c)
+        rows[rank], rows[piv] = rows[piv], rows[rank]
+        ops[rank], ops[piv] = ops[piv], ops[rank]
+        for r in range(n):
+            if r != rank and ((rows[r] >> col) & 1):
+                rows[r] ^= rows[rank]
+                ops[r] ^= ops[rank]
+        pivots.append(col)
         rank += 1
-
-    zero_aug = tuple(aug[rank:])
-
-    rhs_full = [0] * h
-    for r, pc in enumerate(pivot_cols):
-        a = aug[r]
-        epc = e_full[pc]
-        while a:
-            lsb = a & -a
-            rhs_full[lsb.bit_length() - 1] ^= epc
-            a ^= lsb
-
-    pivot_set = set(pivot_cols)
+    pivot_set = set(pivots)
+    free = [c for c in range(n) if c not in pivot_set]
+    # Null-space basis vectors (press patterns that change nothing).
     basis = []
-    for f in range(h):
-        if f in pivot_set:
-            continue
-        bit_f = 1 << f
-        v = e_full[f]
-        for r, pc in enumerate(pivot_cols):
-            if rows[r] & bit_f:
-                v ^= e_full[pc]
-        basis.append(v)
-
-    k = len(basis)
-    if k == 0:
-        all_null = ()
-    elif k == 1:
-        all_null = (basis[0],)
-    else:
-        ns = [0]
-        for b in basis:
-            ns.extend(map(b.__xor__, list(ns)))  # fix: snapshot, else map reads growing list forever
-        all_null = tuple(ns)
-
-    return mask_h, zero_aug, tuple(rhs_full), all_null
+    for f in free:
+        vec = 1 << f
+        for i, p in enumerate(pivots):
+            if (rows[i] >> f) & 1:
+                vec |= 1 << p
+        basis.append(vec)
+    return tuple(rows), tuple(ops), tuple(pivots), tuple(basis), rank
 
 
-def main() -> None:
-    data = sys.stdin.buffer.read().split()
+def solve_board(h, w, lit):
+    rows, ops, pivots, basis, rank = build(h, w)
+    n = h * w
+    # Consistency: rows below rank must have zero RHS.
+    sol = 0
+    for i in range(n):
+        rhs = bin(ops[i] & lit).count("1") & 1
+        if i < rank:
+            if rhs:
+                sol |= 1 << pivots[i]
+        elif rhs:
+            return -1
+    best = bin(sol).count("1")
+    # Enumerate null-space combinations for the minimum press count.
+    for combo in range(1, 1 << len(basis)):
+        cand = sol
+        m = combo
+        j = 0
+        while m:
+            if m & 1:
+                cand ^= basis[j]
+            m >>= 1
+            j += 1
+        cnt = bin(cand).count("1")
+        if cnt < best:
+            best = cnt
+    return best
+
+
+def main():
+    data = sys.stdin.read().strip().split()
     if not data:
         return
-
-    t = int(data[0])
-    idx = 1
-    cache = {}
+    it = iter(data)
+    t = int(next(it))
     out = []
-    bc = int.bit_count
-
     for _ in range(t):
-        H = int(data[idx])
-        W = int(data[idx + 1])
-        idx += 2
-
-        if H <= W:
-            h, w = H, W
-            cols = [0] * W
-            bit = 1
-            for r in range(H):
-                row = data[idx + r]
-                for c in range(W):
-                    if row[c] & 1:
-                        cols[c] |= bit
-                bit <<= 1
-        else:
-            h, w = W, H
-            cols = [int(data[idx + r], 2) for r in range(H)]
-        idx += H
-
-        if not any(cols):
-            out.append("0")
-            continue
-
-        key = (h, w)
-        entry = cache.get(key)
-        if entry is None:
-            entry = _precompute(h, w)
-            cache[key] = entry
-        mask_h, zero_aug, rhs_full, all_null = entry
-
-        c_prev = 0
-        c_cur = 0
-        p_full = 0
-        for c in cols:
-            c_next = c ^ ((c_cur ^ (c_cur << 1) ^ (c_cur >> 1)) & mask_h) ^ c_prev
-            c_prev = c_cur
-            c_cur = c_next
-            p_full = (p_full << h) | c_next
-        rhs = c_cur
-
-        if zero_aug:
-            ok = True
-            for a in zero_aug:
-                if (a & rhs).bit_count() & 1:
-                    ok = False
-                    break
-            if not ok:
-                out.append("-1")
-                continue
-
-        sol = p_full >> h
-        tmp = rhs
-        while tmp:
-            lsb = tmp & -tmp
-            sol ^= rhs_full[lsb.bit_length() - 1]
-            tmp ^= lsb
-
-        n = len(all_null)
-        if n == 0:
-            best = sol.bit_count()
-        elif n == 1:
-            w0 = sol.bit_count()
-            w1 = (sol ^ all_null[0]).bit_count()
-            best = w0 if w0 < w1 else w1
-        else:
-            best = min(map(bc, map(sol.__xor__, all_null)))
-
-        out.append(str(best))
-
-    sys.stdout.write("\n".join(out) + "\n")
+        h = int(next(it)); w = int(next(it))
+        lit = 0
+        for r in range(h):
+            line = next(it).strip()
+            for c, ch in enumerate(line[:w]):
+                if ch == "1":
+                    lit |= 1 << (r * w + c)
+        out.append(str(solve_board(h, w, lit)))
+    sys.stdout.write("\n".join(out))
 
 
 if __name__ == "__main__":
